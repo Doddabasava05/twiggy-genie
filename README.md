@@ -1,41 +1,83 @@
 # Twiggy Genie
 
-Twiggy Genie is a food-ordering simulator for the India AI Open assessment. You can browse menus in React or ask a Gemini assistant to search, build a cart and explain a checkout preview. Both paths use the same FastAPI commerce services. The simulator has no restaurant dispatch or payment integration.
+**Find a meal, review the cart and decide when to order.** Twiggy Genie is a food-ordering simulator built for the India AI Open assessment. Browse menus in the React dashboard or ask Genie, a Gemini assistant, to help through chat. Both paths use the same FastAPI commerce services. The simulator has no restaurant dispatch or payment integration.
 
-## Problem and approach
+## Highlights
 
-A request like “dinner for two under ₹500” leaves room for mistakes about quantity, ingredients, availability and consent. Genie asks for clarification when needed. The backend checks the cart against the account profile, calculates totals in integer rupees and requires a separate confirmation before placement.
+“Dinner for two under ₹500” gives Genie a budget and a group size. It still needs to know what to order. Genie can ask about the dish, quantity or restaurant, and you can follow its tool activity in chat.
 
-- Register, manage delivery addresses and set a diet, allergen exclusions and an optional budget.
-- Filter restaurants, inspect menu metadata, compare estimated delivery times and edit a single-restaurant cart.
-- Follow tool activity in chat, review the order, acknowledge totals above ₹2,000 and explicitly confirm.
-- Track simulated orders and cancel while the status is `PLACED` or `ACCEPTED`.
+- **Personal preferences.** Register, manage delivery addresses and set a diet, allergen exclusions and an optional budget.
+- **Menu discovery.** Filter restaurants, inspect menu details and listed allergens, compare delivery estimates and edit a single-restaurant cart.
+- **Checkout controls.** The backend checks the cart against your profile and calculates totals in integer rupees. Totals above ₹2,000 require a separate acknowledgement before final confirmation.
+- **Order tracking.** Follow a simulated order and cancel while its status is `PLACED` or `ACCEPTED`.
 
 **Verification snapshot** — 284 backend tests and 17 frontend tests passed. All 18 commerce tests also passed on isolated PostgreSQL 16. Docker image builds and complete Compose integration remain unverified. See [verification and remaining work](IMPLEMENTATION_PLAN.md).
 
-## Screenshots
+## Table of contents
 
-| View | Status |
-| --- | --- |
-| Desktop chat, restaurant cards and cart | Placeholder — capture with synthetic account data |
-| Mobile navigation and order review | Placeholder — capture with synthetic account data |
+- [Highlights](#highlights) · [Demo and screenshots](#demo-and-screenshots)
+- [Architecture and stack](#architecture-and-stack) · [Project layout](#project-layout)
+- [Local installation](#local-installation) · [Dataset setup](#dataset-setup) · [Backend](#backend) · [Frontend](#frontend)
+- [Offline verification](#offline-verification) · [Environment variables](#environment-variables)
+- [API and MCP](#api-and-mcp) · [MCP ordering workflow](#mcp-ordering-workflow)
+- [Historical evaluation results](#historical-evaluation-results) · [Security and privacy](#security-and-privacy)
+- [Deployment preparation](#deployment-preparation) · [Known limitations](#known-limitations)
+
+## Demo and screenshots
+
+- **Demo video URL — pending.** Insert a link here after recording the search, cart review and confirmation steps with a synthetic account.
+- **Live application URL — pending.** Insert a verified public URL here only after deployment and access checks.
+
+### Screenshots
+
+Replace each instruction below with a genuine screenshot and descriptive alt text. Use synthetic account data, hide personal details and credentials, and check permission to share any visible dataset content.
+
+1. **Desktop** — insert a capture here showing chat, restaurant cards and the cart side by side.
+2. **Mobile** — insert captures here showing navigation and the order review screen before confirmation.
 
 ## Architecture and stack
 
 React, TypeScript, Vite, Tailwind CSS and React Router provide the interface. FastAPI and Pydantic handle REST. The Python agent calls Gemini and uses the official MCP SDK over Streamable HTTP for commerce. REST and MCP share SQLAlchemy services. Development uses SQLite. The deployment configuration uses Nginx, PostgreSQL 16, psycopg and Alembic. See the [architecture diagram and trust boundaries](ARCHITECTURE.md).
 
+## Project layout
+
+**Repository files** (selected paths relative to the project root)
+
 ```text
-backend/
-  app/          API routes, security, commerce, MCP and Genie
-  migrations/   Alembic baseline and migration environment
-  scripts/      Dataset validation, import and evaluation
-  tests/        Backend, transport and safety tests
-frontend/
-  src/          React app, API client, account state and tests
-  nginx.conf    Static assets, REST and MCP proxy
-docker-compose.yml
-work/dataset_inspect/   Private local dataset installation
-outputs/evaluation/     Historical evidence in the assessment workspace
+.
+├── backend/
+│   ├── app/             API routes, security, commerce, MCP and Genie
+│   ├── migrations/      Alembic baseline and migration environment
+│   ├── scripts/         Dataset manifest, validation, import and evaluation
+│   ├── tests/           Backend, transport and safety tests
+│   ├── Dockerfile
+│   ├── EVALUATION.md
+│   └── requirements.txt
+├── frontend/
+│   ├── src/             React app, API client, account state and tests
+│   ├── Dockerfile
+│   ├── nginx.conf       Static assets, REST and MCP proxy
+│   ├── package.json
+│   └── package-lock.json
+├── .env.production.example
+├── docker-compose.yml
+├── ARCHITECTURE.md
+├── DATASET_ANALYSIS.md
+├── EVALUATION_RESULTS.md
+├── IMPLEMENTATION_PLAN.md
+└── README.md
+```
+
+**Private local files** are ignored by Git. A fresh checkout includes the [dataset analysis](DATASET_ANALYSIS.md), manifest and [historical summary](EVALUATION_RESULTS.md). Obtain the dataset separately. Raw evaluation reports are unnecessary for local startup.
+
+```text
+work/dataset_inspect/twiggy_genie_v1/   Authorized dataset installation
+outputs/evaluation/                    Historical reports and checkpoints
+backend/evaluation-data/               Isolated evaluation database
+backend/twiggy.db                      Default development database
+backend/.env                           Private development settings
+frontend/.env                          Local public API configuration
+.env                                   Private Compose settings
 ```
 
 ## Local installation
@@ -149,9 +191,25 @@ REST routes include:
 - `POST /api/agent/conversations`, `POST /api/agent/conversations/{id}/messages`, `GET /api/agent/conversations/{id}`
 - `GET /health`
 
-Registration, login, health and catalog reads are public. Personal data and commerce mutations require a bearer token. `/mcp` uses the official Streamable HTTP protocol and authenticates each request. Its eight tools are `search_restaurants`, `get_menu`, `add_to_cart`, `view_cart`, `preview_order`, `place_order`, `track_order`, and `cancel_order`. MCP tools reuse commerce services and accept no user ID.
+Registration, login, health and catalog reads are public. Personal data and commerce mutations require a bearer token. `/mcp` uses the official Streamable HTTP protocol and authenticates each request. Its eight tools reuse commerce services and accept no user ID.
 
-## Evaluation results
+### MCP ordering workflow
+
+For a request such as “Find dinner for two under ₹500,” Genie can start with a search. Browsing alone gives no permission to change the cart. The following steps illustrate one possible conversation.
+
+| Step | MCP tool | What happens |
+| --- | --- | --- |
+| 1. Find restaurants | `search_restaurants` | Genie searches for options in the user's city and applies relevant preferences. |
+| 2. Check the menu | `get_menu` | Genie checks dishes and prices, clarifies ambiguous selections and asks before substituting an unavailable item. |
+| 3. Build the cart | `view_cart`, `add_to_cart` | After a clear request to add a dish, Genie checks the current cart and requests the change. The backend validates the selection. |
+| 4. Review | `preview_order` | Genie shows the items, quantities, total and ETA. A cart change invalidates the preview. |
+| 5. Acknowledge if needed | `preview_order` | Above ₹2,000, Genie shows a warning. Only after explicit acknowledgement can it submit the acknowledgement ID for a final preview. |
+| 6. Confirm placement | `place_order` | Genie asks for final confirmation. After explicit consent, it submits the preview's single-use, unexpired confirmation ID. The backend rechecks the cart before creating a simulated order. |
+| 7. Follow the order | `track_order`, `cancel_order` | Check status or request cancellation while the order is `PLACED` or `ACCEPTED`. |
+
+**Acknowledging a high total never authorizes placement.** If the preview expires or the cart changes, review a fresh preview and confirm again.
+
+## Historical evaluation results
 
 The completed historical Gemini run covered all 40 original intents. **31 of 40 passed every recorded assertion** and 9 failed at least one. Of 75 individual assertions, 66 passed and 9 failed. The evaluator recorded zero demonstrated constraint violations. It cannot establish that every recommendation was safe.
 
@@ -168,6 +226,8 @@ The first pass was rate-limited. The completed report retains eight original out
 - See [deployment preparation](#deployment-preparation) for signing requirements, host and origin restrictions, and the single-worker limit.
 
 ## Deployment preparation
+
+**Verification pending.** Docker image builds and end-to-end Compose integration still require Docker Engine verification. The commands below describe the intended setup. No successful deployment is claimed.
 
 ### Supported topology
 
