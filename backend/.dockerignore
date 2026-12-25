@@ -1,0 +1,19 @@
+# Deny by default. Include only the runtime, migration and offline import files.
+**
+!requirements.txt
+!alembic.ini
+!app/**/*.py
+!migrations/**/*.py
+!migrations/script.py.mako
+!scripts/__init__.py
+!scripts/import_dataset.py
+!scripts/validate_dataset.py
+!scripts/dataset_manifest.json
+**/__pycache__/**
+**/.env*
+**/.venv/**
+**/venv/**
+**/node_modules/**
+**/secrets/**
+**/secrets.py
+**/credentials.py

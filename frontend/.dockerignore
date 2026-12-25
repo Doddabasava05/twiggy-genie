@@ -1,0 +1,17 @@
+**
+!package.json
+!package-lock.json
+!index.html
+!tsconfig*.json
+!vite.config.ts
+!nginx.conf
+!src/**/*.tsx
+!src/**/*.ts
+!src/**/*.css
+src/**/*.test.*
+src/test-setup.ts
+**/.env*
+**/node_modules/**
+**/secrets/**
+**/secrets.ts
+**/credentials.ts

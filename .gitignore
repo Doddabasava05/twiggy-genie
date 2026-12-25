@@ -1,0 +1,73 @@
+# Private configuration. Publish only the reviewed templates.
+.env
+.env.*
+!/.env.production.example
+!/backend/.env.example
+!/frontend/.env.example
+.envrc
+.npmrc
+.pypirc
+*.pem
+*.key
+*.p12
+*.pfx
+secrets/
+credentials.json
+service-account*.json
+
+# Python and local data
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.db
+*.sqlite
+*.sqlite3
+*.db-*
+*.sqlite-*
+*.sqlite3-*
+.coverage
+.coverage.*
+htmlcov/
+evaluation-data/
+/outputs/evaluation/
+
+# Private assessment material and temporary verification tools
+work/
+# Organizer-supplied assessment data stays local wherever it is extracted.
+twiggy_genie_v1/
+*twiggy_genie_v1.zip
+*.zip
+*.tgz
+*.tar
+*.tar.gz
+*.7z
+*.rar
+
+# Frontend dependencies and generated artifacts
+node_modules/
+dist/
+coverage/
+.vite/
+*.tsbuildinfo
+
+# Local tooling and transient files
+.vscode/
+.idea/
+.vs/
+*.code-workspace
+.DS_Store
+Thumbs.db
+*.log
+*.log.*
+logs/
+tmp/
+temp/
+*.tmp
+*.temp
+*.bak
+*.swp
+*~
