@@ -1,14 +1,28 @@
-# Deny by default. Include only the runtime, migration and offline import files.
+
+# Exclude everything by default
 **
+
+# Include required runtime files
 !requirements.txt
 !alembic.ini
+
+# Include backend application
+!app/
 !app/**/*.py
+
+# Include Alembic migrations
+!migrations/
 !migrations/**/*.py
 !migrations/script.py.mako
+
+# Include required scripts
+!scripts/
 !scripts/__init__.py
 !scripts/import_dataset.py
 !scripts/validate_dataset.py
 !scripts/dataset_manifest.json
+
+# Exclude caches, environments and secrets
 **/__pycache__/**
 **/.env*
 **/.venv/**
