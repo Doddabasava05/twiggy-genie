@@ -8,10 +8,18 @@
 
 # Include backend application
 !app/
+!app/api/
+!app/core/
+!app/database/
+!app/mcp_server/
+!app/models/
+!app/schemas/
+!app/services/
 !app/**/*.py
 
 # Include Alembic migrations
 !migrations/
+!migrations/versions/
 !migrations/**/*.py
 !migrations/script.py.mako
 
