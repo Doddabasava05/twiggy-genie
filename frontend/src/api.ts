@@ -1,5 +1,5 @@
 import { account, read, validId, write } from './storage'
-import type { Address, AgentReply, AuthResult, Cart, Dish, Order, Preview, Profile, Restaurant, User } from './types'
+import type { Address, AgentReply, ChatMessage, AuthResult, Cart, Dish, Order, Preview, Profile, Restaurant, User } from './types'
 
 const base = (import.meta.env.VITE_API_BASE_URL || (import.meta.env.PROD ? '' : 'http://localhost:8000')).replace(/\/+$/, '')
 let token: string | null = read('twiggy.token')
@@ -29,9 +29,10 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
     if (session === generation) setToken(null)
   }
   if (!response.ok) {
-    const payload = await response.json().catch(() => ({})) as { detail?: string | { message?: string } }
+    const payload = await response.json().catch(() => ({})) as { detail?: string | { message?: string; code?: string } }
     const detail = typeof payload.detail === 'string' ? payload.detail : payload.detail?.message
-    throw new Error(detail || `Request failed (${response.status})`)
+    const code = typeof payload.detail === 'object' ? payload.detail?.code : undefined
+    throw Object.assign(new Error(detail || `Request failed (${response.status})`), { code })
   }
   if (response.status === 204) return undefined as T
   const result = await response.json()
@@ -49,6 +50,9 @@ export const api = {
   updateAddress: (id: number, value: Partial<Address>) => request<Address>(`/api/addresses/${id}`, { method: 'PATCH', body: JSON.stringify(value) }),
   deleteAddress: (id: number) => request<void>(`/api/addresses/${id}`, { method: 'DELETE' }),
   restaurants: (params: URLSearchParams) => request<Restaurant[]>(`/api/restaurants?${params}`),
+  nextOpening: (params: URLSearchParams) => request<{ checked_at: string; open_now: boolean; next_open_at: string | null }>(
+    `/api/restaurants/next-opening?${params}`,
+  ),
   menu: (id: string) => request<{ restaurant: Restaurant; dishes: Dish[] }>(`/api/restaurants/${id}/menu`),
   cart: () => request<Cart>('/api/cart'),
   addCart: (dish_id: string, quantity = 1) => request<Cart>('/api/cart/items', { method: 'POST', body: JSON.stringify({ dish_id, quantity }) }),
@@ -58,10 +62,11 @@ export const api = {
   acknowledge: (acknowledgement_id: string) => request<{ acknowledged: boolean }>('/api/cart/acknowledge-high-value', { method: 'POST', body: JSON.stringify({ acknowledgement_id }) }),
   place: (confirmation_id: string) => request<Order>('/api/orders', { method: 'POST', body: JSON.stringify({ confirmation_id }) }),
   order: (id: string) => request<Order>(`/api/orders/${id}`),
+  orders: (status?: string) => request<Order[]>(status ? `/api/orders?status=${encodeURIComponent(status)}` : '/api/orders'),
   cancel: (id: string) => request<Order>(`/api/orders/${id}/cancel`, { method: 'POST' }),
   createConversation: () => request<{ conversation_id: string }>('/api/agent/conversations', { method: 'POST', signal: AbortSignal.timeout(20000) }),
   message: (id: string, message: string) => request<AgentReply>(`/api/agent/conversations/${id}/messages`, { method: 'POST', body: JSON.stringify({ message }) }),
-  history: (id: string) => request<{ conversation_id: string; messages: Array<{ role: 'user' | 'assistant'; content: string }> }>(`/api/agent/conversations/${id}`, { signal: AbortSignal.timeout(20000) }),
+  history: (id: string) => request<{ conversation_id: string; messages: ChatMessage[] }>(`/api/agent/conversations/${id}`, { signal: AbortSignal.timeout(20000) }),
   userFromToken: (): User | null => {
     try {
       const encoded = (token || '').split('.')[0].replace(/-/g, '+').replace(/_/g, '/')

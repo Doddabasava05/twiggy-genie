@@ -29,7 +29,7 @@ def create_conversation(user: User = Depends(get_current_user), db: Session = De
     return ConversationResponse(conversation_id=conversation.id)
 
 
-@router.post("/conversations/{conversation_id}/messages", response_model=AgentMessageResponse)
+@router.post("/conversations/{conversation_id}/messages", response_model=AgentMessageResponse, response_model_exclude_none=True)
 async def send_message(
     conversation_id: str, request: MessageRequest, response: Response,
     credentials: HTTPAuthorizationCredentials | None = Depends(bearer),
@@ -82,5 +82,10 @@ def get_conversation(
         role = item.get("role")
         text = "".join(part.get("text", "") for part in item.get("parts", []) if isinstance(part, dict))
         if role in {"user", "model"} and text:
-            messages.append({"role": "assistant" if role == "model" else "user", "content": text})
+            message: dict[str, object] = {"role": "assistant" if role == "model" else "user", "content": text}
+            if role == "model" and "demo_view" in item:
+                message["demo"] = item["demo_view"]
+            if role == "model" and "recommendations" in item:
+                message["recommendations"] = item["recommendations"]
+            messages.append(message)
     return ConversationHistoryResponse(conversation_id=conversation.id, messages=messages)

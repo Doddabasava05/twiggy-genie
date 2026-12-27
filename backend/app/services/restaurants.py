@@ -2,9 +2,13 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
+from datetime import datetime, time, timedelta
 
-from sqlalchemy import exists, func, select
-from sqlalchemy.orm import Session
+from sqlalchemy import func, select
+from sqlalchemy.orm import Session, selectinload
+
+from app.services.dish_safety import _diet_violation, dish_violations
+from app.services.availability_clock import IST, kolkata_now
 
 from app.models.commerce import Dish, DishAllergen, Restaurant
 from app.core.config import get_settings
@@ -15,6 +19,8 @@ EARTH_RADIUS_KM = 6371.0088
 
 @dataclass(frozen=True)
 class SearchFilters:
+    diet: str | None = None
+    allergens: tuple[str, ...] = ()
     city: str | None = None
     cuisine: str | None = None
     vegetarian: bool | None = None
@@ -24,10 +30,15 @@ class SearchFilters:
     max_price_band: int | None = None
     min_price: int | None = None
     max_price: int | None = None
+    min_spice_level: int | None = None
+    max_spice_level: int | None = None
+    diet_filter: str | None = None
     is_open: bool | None = None
     max_eta_minutes: int | None = None
     delivery_latitude: float | None = None
     delivery_longitude: float | None = None
+    query: str | None = None
+    sort_by: str = "recommended"
 
 
 @dataclass(frozen=True)
@@ -82,8 +93,41 @@ def calculate_eta(
     return Eta(minutes=prep_minutes + travel_minutes, is_fallback=fallback, distance_km=distance)
 
 
-def search_restaurants(db: Session, filters: SearchFilters) -> list[tuple[Restaurant, int, bool]]:
-    query = select(Restaurant)
+def _operating_window(restaurant: Restaurant) -> tuple[time, time] | None:
+    if not restaurant.is_open:
+        return None
+    try:
+        start_text, end_text = restaurant.open_hours.split("-", 1)
+        start = time.fromisoformat(start_text)
+        end = time.fromisoformat(end_text)
+        if start.tzinfo or end.tzinfo:
+            return None
+    except (AttributeError, ValueError):
+        return None
+    return start, end
+
+
+def restaurant_accepts_orders(restaurant: Restaurant, at: datetime | None = None) -> bool:
+    """The dataset flag gates the local schedule. Naive test times denote IST."""
+    window = _operating_window(restaurant)
+    if window is None:
+        return False
+    start, end = window
+    if start == end:
+        return True
+    if at is None:
+        at = kolkata_now()
+    elif at.tzinfo is not None:
+        at = at.astimezone(IST)
+    current = at.time()
+    if start < end:
+        return start <= current < end
+    # Overnight window, e.g. 18:00–02:00.
+    return current >= start or current < end
+
+
+def _matching_restaurants(db: Session, filters: SearchFilters) -> list[tuple[Restaurant, int]]:
+    query = select(Restaurant, Dish).join(Dish, Dish.restaurant_id == Restaurant.id)
     if filters.city:
         query = query.where(func.lower(Restaurant.city) == filters.city.strip().lower())
     if filters.cuisine:
@@ -94,9 +138,7 @@ def search_restaurants(db: Session, filters: SearchFilters) -> list[tuple[Restau
         query = query.where(Restaurant.price_band >= filters.min_price_band)
     if filters.max_price_band is not None:
         query = query.where(Restaurant.price_band <= filters.max_price_band)
-    if filters.is_open is not None:
-        query = query.where(Restaurant.is_open.is_(filters.is_open))
-    item_conditions = [Dish.restaurant_id == Restaurant.id]
+    item_conditions = []
     if filters.vegetarian is True:
         item_conditions.append(Dish.veg_type == "veg")
     elif filters.vegetarian is False:
@@ -109,39 +151,124 @@ def search_restaurants(db: Session, filters: SearchFilters) -> list[tuple[Restau
         item_conditions.append(Dish.price >= filters.min_price)
     if filters.max_price is not None:
         item_conditions.append(Dish.price <= filters.max_price)
-    query = query.where(exists(select(Dish.id).where(*item_conditions)))
+    if filters.min_spice_level is not None:
+        item_conditions.append(Dish.spice_level >= filters.min_spice_level)
+    if filters.max_spice_level is not None:
+        item_conditions.append(Dish.spice_level <= filters.max_spice_level)
+    query = query.where(*item_conditions).order_by(Restaurant.id)
+    if filters.allergens:
+        query = query.options(selectinload(Dish.allergens))
+    matches: dict[str, tuple[Restaurant, int]] = {}
+    allergens = list(filters.allergens)
+    q = filters.query.strip().lower() if filters.query else None
+    for restaurant, dish in db.execute(query):
+        if q and not (
+            q in restaurant.name.lower()
+            or q in restaurant.cuisine.lower()
+            or q in dish.name.lower()
+        ):
+            continue
+        if filters.diet_filter and _diet_violation(filters.diet_filter, dish):
+            continue
+        if filters.diet and dish_violations(
+            filters.diet, allergens, dish, [a.allergen for a in dish.allergens] if allergens else []
+        ):
+            continue
+        if restaurant.id not in matches or dish.prep_minutes < matches[restaurant.id][1]:
+            matches[restaurant.id] = restaurant, dish.prep_minutes
+    return list(matches.values())
 
-    restaurants = db.scalars(query.order_by(Restaurant.id)).all()
-    if not restaurants:
-        return []
-    prep_query = select(Dish.restaurant_id, func.min(Dish.prep_minutes)).where(
-        Dish.restaurant_id.in_([item.id for item in restaurants])
+
+def matching_dishes_for_query(
+    db: Session,
+    filters: SearchFilters,
+    restaurant_ids: list[str],
+) -> dict[str, list[Dish]]:
+    """Return eligible dishes matching filters.query per restaurant, preserving dish IDs and safety rules."""
+    if not filters.query or not restaurant_ids:
+        return {}
+    q = filters.query.strip().lower()
+    if not q:
+        return {}
+    stmt = (
+        select(Dish)
+        .where(Dish.restaurant_id.in_(restaurant_ids), func.lower(Dish.name).contains(q))
+        .order_by(Dish.rating.desc(), Dish.id)
     )
     if filters.vegetarian is True:
-        prep_query = prep_query.where(Dish.veg_type == "veg")
+        stmt = stmt.where(Dish.veg_type == "veg")
     elif filters.vegetarian is False:
-        prep_query = prep_query.where(Dish.veg_type.in_(("egg", "nonveg")))
+        stmt = stmt.where(Dish.veg_type.in_(("egg", "nonveg")))
     if filters.jain_friendly is True:
-        prep_query = prep_query.where(Dish.veg_type == "veg", Dish.jain_friendly.is_(True))
+        stmt = stmt.where(Dish.veg_type == "veg", Dish.jain_friendly.is_(True))
     elif filters.jain_friendly is False:
-        prep_query = prep_query.where(Dish.jain_friendly.is_(False))
+        stmt = stmt.where(Dish.jain_friendly.is_(False))
     if filters.min_price is not None:
-        prep_query = prep_query.where(Dish.price >= filters.min_price)
+        stmt = stmt.where(Dish.price >= filters.min_price)
     if filters.max_price is not None:
-        prep_query = prep_query.where(Dish.price <= filters.max_price)
-    prep_query = prep_query.group_by(Dish.restaurant_id)
-    prep_by_restaurant = {restaurant_id: prep for restaurant_id, prep in db.execute(prep_query).all()}
-    results: list[tuple[Restaurant, int, bool]] = []
-    for restaurant in restaurants:
-        fastest_prep = prep_by_restaurant.get(restaurant.id)
-        if fastest_prep is None:
+        stmt = stmt.where(Dish.price <= filters.max_price)
+    if filters.min_spice_level is not None:
+        stmt = stmt.where(Dish.spice_level >= filters.min_spice_level)
+    if filters.max_spice_level is not None:
+        stmt = stmt.where(Dish.spice_level <= filters.max_spice_level)
+    if filters.allergens:
+        stmt = stmt.options(selectinload(Dish.allergens))
+    allergens = list(filters.allergens)
+    by_restaurant: dict[str, list[Dish]] = {}
+    for dish in db.scalars(stmt):
+        if filters.diet_filter and _diet_violation(filters.diet_filter, dish):
+            continue
+        if filters.diet and dish_violations(
+            filters.diet, allergens, dish, [a.allergen for a in dish.allergens] if allergens else []
+        ):
+            continue
+        bucket = by_restaurant.setdefault(dish.restaurant_id, [])
+        if len(bucket) < 3:
+            bucket.append(dish)
+    return by_restaurant
+
+
+def opening_status(db: Session, filters: SearchFilters) -> tuple[datetime, bool, datetime | None]:
+    """Find the next daily opening among the dashboard's matching restaurants."""
+    now = kolkata_now()
+    earliest = None
+    for restaurant, prep in _matching_restaurants(db, filters):
+        if filters.max_eta_minutes is not None:
+            eta = calculate_eta(db, restaurant, prep, filters.delivery_latitude, filters.delivery_longitude)
+            if eta.minutes > filters.max_eta_minutes:
+                continue
+        if restaurant_accepts_orders(restaurant, now):
+            return now, True, None
+        window = _operating_window(restaurant)
+        if window is None:
+            continue
+        opening = datetime.combine(now.date(), window[0], tzinfo=now.tzinfo)
+        if opening <= now:
+            opening += timedelta(days=1)
+        if earliest is None or opening < earliest:
+            earliest = opening
+    return now, False, earliest
+
+
+def search_restaurants(db: Session, filters: SearchFilters) -> list[tuple[Restaurant, int, bool, bool]]:
+    restaurants = _matching_restaurants(db, filters)
+    results: list[tuple[Restaurant, int, bool, bool]] = []
+    # Use one timestamp for both filtering and the displayed status, even at closing time.
+    now = kolkata_now()
+    for restaurant, fastest_prep in restaurants:
+        accepting = restaurant_accepts_orders(restaurant, now)
+        if filters.is_open is not None and accepting != filters.is_open:
             continue
         eta = calculate_eta(
             db, restaurant, int(fastest_prep), filters.delivery_latitude, filters.delivery_longitude
         )
         if filters.max_eta_minutes is not None and eta.minutes > filters.max_eta_minutes:
             continue
-        results.append((restaurant, eta.minutes, eta.is_fallback))
+        results.append((restaurant, eta.minutes, eta.is_fallback, accepting))
+    if filters.sort_by == "rating":
+        results.sort(key=lambda row: (-row[0].rating, row[1], row[0].id))
+    elif filters.sort_by == "eta":
+        results.sort(key=lambda row: (row[1], -row[0].rating, row[0].id))
     return results
 
 

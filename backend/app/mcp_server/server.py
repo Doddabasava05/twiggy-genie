@@ -11,14 +11,14 @@ from app.mcp_server.auth import BearerAuthMiddleware, get_mcp_principal, session
 from app.core.config import get_settings
 from app.models.identity import User
 from app.schemas.commerce import CartPreviewResponse, CartResponse, OrderResponse
-from app.schemas.restaurant import DishSummary, RestaurantSummary
+from app.schemas.restaurant import DishSummary, RestaurantMenu, RestaurantSummary
 from app.services.commerce import (
     CommerceError, acknowledge_high_value, add_to_cart as commerce_add_to_cart,
     cancel_order as commerce_cancel_order, get_order as commerce_get_order, remove_cart_item as commerce_remove_cart_item,
     place_order as commerce_place_order, preview_order as commerce_preview_order,
     update_cart_item as commerce_update_cart_item, view_cart as commerce_view_cart,
 )
-from app.services.restaurants import SearchFilters, get_restaurant_menu, search_restaurants
+from app.services.restaurants import SearchFilters, get_restaurant_menu, restaurant_accepts_orders, search_restaurants
 
 
 class SearchRestaurantsResult(BaseModel):
@@ -26,10 +26,8 @@ class SearchRestaurantsResult(BaseModel):
     restaurants: list[RestaurantSummary]
 
 
-class GetMenuResult(BaseModel):
+class GetMenuResult(RestaurantMenu):
     model_config = ConfigDict(extra="forbid")
-    restaurant: RestaurantSummary
-    dishes: list[DishSummary]
 
 
 class ConfirmationResult(BaseModel):
@@ -60,7 +58,7 @@ def search_restaurants_tool(
     max_price_band: Annotated[int | None, Field(ge=1, le=4, description="Maximum dataset restaurant price band.")] = None,
     min_price: Annotated[int | None, Field(ge=0, description="Minimum dish price in whole rupees.")] = None,
     max_price: Annotated[int | None, Field(ge=0, description="Maximum dish price in whole rupees.")] = None,
-    is_open: Annotated[bool | None, Field(description="Filter by the dataset restaurant availability flag.")] = None,
+    is_open: Annotated[bool | None, Field(description="Filter by current order availability (open flag and Asia/Kolkata hours). Use true for ordering now.")] = None,
     max_eta_minutes: Annotated[int | None, Field(ge=1, le=1440, description="Maximum estimate from fastest matching dish prep plus travel.")] = None,
     delivery_latitude: Annotated[float | None, Field(ge=-90, le=90, description="Optional destination latitude; provide with longitude.")] = None,
     delivery_longitude: Annotated[float | None, Field(ge=-180, le=180, description="Optional destination longitude; provide with latitude.")] = None,
@@ -83,9 +81,9 @@ def search_restaurants_tool(
             RestaurantSummary(
                 id=item.id, name=item.name, city=item.city, cuisine=item.cuisine,
                 description=item.description, latitude=item.latitude, longitude=item.longitude,
-                rating=item.rating, open_hours=item.open_hours, is_open=item.is_open,
+                rating=item.rating, open_hours=item.open_hours, is_open=accepting,
                 price_band=item.price_band, estimated_eta_minutes=eta, eta_is_fallback=fallback,
-            ) for item, eta, fallback in results
+            ) for item, eta, fallback, accepting in results
         ])
 
 
@@ -108,7 +106,7 @@ def get_menu_tool(
             restaurant=RestaurantSummary(
                 id=restaurant.id, name=restaurant.name, city=restaurant.city, cuisine=restaurant.cuisine,
                 description=restaurant.description, latitude=restaurant.latitude, longitude=restaurant.longitude,
-                rating=restaurant.rating, open_hours=restaurant.open_hours, is_open=restaurant.is_open,
+                rating=restaurant.rating, open_hours=restaurant.open_hours, is_open=restaurant_accepts_orders(restaurant),
                 price_band=restaurant.price_band, estimated_eta_minutes=fastest_eta, eta_is_fallback=fallback,
             ),
             dishes=[

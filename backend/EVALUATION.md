@@ -4,6 +4,8 @@ See the [five historical reports compared](../EVALUATION_RESULTS.md). This guide
 
 ## Isolation and setup
 
+The [browser demo](../demo/README.md) is separate from the evaluation runner. Its clock is fixed, its evaluation-token endpoint is blocked and its SQLite volume must never be used for evaluation. Historical scores exclude demo transactions and offline tests.
+
 Follow [dataset setup](../README.md#dataset-setup) and [backend installation](../README.md#backend). The importer verifies all six source files. The runner verifies the original `intents.json` hash and ordered IDs 1–40. Each attempt creates a fresh synthetic user and conversation. It copies diet, city, allergens and any explicit budget. Only ID 5 supplies a profile budget (₹400). The runner sends the original message once, then uses the reply, tool traces and final cart for scoring.
 
 The [startup script](scripts/start_evaluation_backend.ps1) sets `APP_ENV=evaluation`, imports into `backend/evaluation-data/twiggy-evaluation.sqlite3` and serves loopback port 8001. It upserts catalog data without resetting existing records. The backend checks the resolved path. The runner requires HTTP loopback and checks the health response for evaluation mode, SQLite, the dedicated filename and isolation flag. These checks assume a trusted local server. Do not point the runner at a public deployment.

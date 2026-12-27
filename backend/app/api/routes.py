@@ -1,10 +1,14 @@
 from __future__ import annotations
 
+from dataclasses import replace
+from typing import Literal
+
 from fastapi import APIRouter, Depends, HTTPException, Response, status
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.api.dependencies import get_current_user
+from app.api.dependencies import bearer_scheme, get_current_user
+from app.core.allergens import normalize_allergens
 from app.core.config import get_settings
 from app.core.security import create_access_token
 from app.database.session import get_db
@@ -18,17 +22,21 @@ from app.services.auth import (
     DuplicateEmailError, InvalidCredentialsError, authenticate_user, create_evaluation_user, register_user,
 )
 from app.services.profiles import update_profile
-from app.schemas.restaurant import DishSummary, RestaurantMenu, RestaurantSummary
-from app.services.restaurants import SearchFilters, get_restaurant_menu, search_restaurants
+from app.schemas.restaurant import DishSummary, MatchedDish, OpeningStatus, RestaurantMenu, RestaurantSummary
+from app.services.restaurants import (
+    SearchFilters, get_restaurant_menu, matching_dishes_for_query, opening_status,
+    restaurant_accepts_orders, search_restaurants,
+)
 from fastapi import Query
 
 router = APIRouter()
 
 
-@router.get("/api/restaurants", response_model=list[RestaurantSummary], tags=["restaurants"])
-def restaurant_search(
-    city: str | None = Query(default=None, min_length=1, max_length=100),
+def catalog_filters(
+    city: str | None = Query(default=None, min_length=1, max_length=100, pattern=r"\S"),
     cuisine: str | None = Query(default=None, min_length=1, max_length=100),
+    q: str | None = Query(default=None, min_length=1, max_length=100, pattern=r"\S"),
+    sort_by: Literal["recommended", "rating", "eta"] = Query(default="recommended"),
     vegetarian: bool | None = None,
     jain_friendly: bool | None = None,
     min_rating: float | None = Query(default=None, ge=0, le=5),
@@ -36,36 +44,82 @@ def restaurant_search(
     max_price_band: int | None = Query(default=None, ge=1, le=4),
     min_price: int | None = Query(default=None, ge=0),
     max_price: int | None = Query(default=None, ge=0),
-    is_open: bool | None = None,
+    min_spice_level: int | None = Query(default=None, ge=0, le=5),
+    max_spice_level: int | None = Query(default=None, ge=0, le=5),
+    diet_mode: Literal["veg", "jain", "eggetarian", "nonveg"] | None = None,
+    use_profile: bool = False,
+    credentials=Depends(bearer_scheme),
     max_eta_minutes: int | None = Query(default=None, ge=1, le=1440),
     delivery_latitude: float | None = Query(default=None, ge=-90, le=90),
     delivery_longitude: float | None = Query(default=None, ge=-180, le=180),
     db: Session = Depends(get_db),
-) -> list[RestaurantSummary]:
+) -> SearchFilters:
     if (delivery_latitude is None) != (delivery_longitude is None):
         raise HTTPException(status_code=422, detail="delivery latitude and longitude must be provided together")
     if min_price_band is not None and max_price_band is not None and min_price_band > max_price_band:
         raise HTTPException(status_code=422, detail="min_price_band cannot exceed max_price_band")
     if min_price is not None and max_price is not None and min_price > max_price:
         raise HTTPException(status_code=422, detail="min_price cannot exceed max_price")
-    results = search_restaurants(
-        db,
-        SearchFilters(
-            city=city, cuisine=cuisine, vegetarian=vegetarian, jain_friendly=jain_friendly,
-            min_rating=min_rating, min_price_band=min_price_band, max_price_band=max_price_band,
-            min_price=min_price, max_price=max_price, is_open=is_open, max_eta_minutes=max_eta_minutes,
-            delivery_latitude=delivery_latitude, delivery_longitude=delivery_longitude,
-        ),
+    if min_spice_level is not None and max_spice_level is not None and min_spice_level > max_spice_level:
+        raise HTTPException(status_code=422, detail="min_spice_level cannot exceed max_spice_level")
+    profile = None
+    if use_profile:
+        user = get_current_user(credentials, db)
+        profile = db.get(UserProfile, user.id)
+        if profile is None:
+            raise HTTPException(status_code=409, detail="Set up a profile before using personalized search")
+        city = city or profile.city
+        if profile.default_budget is not None:
+            max_price = min(max_price, profile.default_budget) if max_price is not None else profile.default_budget
+    return SearchFilters(
+        city=city, cuisine=cuisine, vegetarian=vegetarian, jain_friendly=jain_friendly,
+        min_rating=min_rating, min_price_band=min_price_band, max_price_band=max_price_band,
+        min_price=min_price, max_price=max_price,
+        min_spice_level=min_spice_level, max_spice_level=max_spice_level,
+        diet_filter=diet_mode,
+        max_eta_minutes=max_eta_minutes,
+        delivery_latitude=delivery_latitude, delivery_longitude=delivery_longitude,
+        diet=profile.diet if profile else None,
+        allergens=tuple(normalize_allergens([row.allergen for row in profile.allergens])) if profile else (),
+        query=q,
+        sort_by=sort_by,
     )
+
+
+@router.get("/api/restaurants", response_model=list[RestaurantSummary], tags=["restaurants"])
+def restaurant_search(
+    is_open: bool | None = None,
+    filters: SearchFilters = Depends(catalog_filters),
+    db: Session = Depends(get_db),
+) -> list[RestaurantSummary]:
+    results = search_restaurants(db, replace(filters, is_open=is_open))
+    matched_by_rest = matching_dishes_for_query(
+        db, filters, [item.id for item, *_ in results]
+    ) if filters.query else {}
     return [
         RestaurantSummary(
             id=item.id, name=item.name, city=item.city, cuisine=item.cuisine, description=item.description,
             latitude=item.latitude, longitude=item.longitude, rating=item.rating, open_hours=item.open_hours,
-            is_open=item.is_open, price_band=item.price_band, estimated_eta_minutes=eta,
+            is_open=accepting, price_band=item.price_band, estimated_eta_minutes=eta,
             eta_is_fallback=fallback,
+            matched_dishes=[
+                MatchedDish(id=d.id, name=d.name, price=d.price)
+                for d in matched_by_rest.get(item.id, [])
+            ],
         )
-        for item, eta, fallback in results
+        for item, eta, fallback, accepting in results
     ]
+
+
+@router.get("/api/restaurants/next-opening", tags=["restaurants"])
+def next_opening(
+    filters: SearchFilters = Depends(catalog_filters),
+    db: Session = Depends(get_db),
+) -> OpeningStatus:
+    if not filters.city:
+        raise HTTPException(status_code=422, detail="City required")
+    checked_at, open_now, next_open_at = opening_status(db, filters)
+    return OpeningStatus(checked_at=checked_at, open_now=open_now, next_open_at=next_open_at)
 
 
 @router.get("/api/restaurants/{restaurant_id}/menu", response_model=RestaurantMenu, tags=["restaurants"])
@@ -87,7 +141,7 @@ def restaurant_menu(
         restaurant=RestaurantSummary(
             id=restaurant.id, name=restaurant.name, city=restaurant.city, cuisine=restaurant.cuisine,
             description=restaurant.description, latitude=restaurant.latitude, longitude=restaurant.longitude,
-            rating=restaurant.rating, open_hours=restaurant.open_hours, is_open=restaurant.is_open,
+            rating=restaurant.rating, open_hours=restaurant.open_hours, is_open=restaurant_accepts_orders(restaurant),
             price_band=restaurant.price_band, estimated_eta_minutes=fastest_eta, eta_is_fallback=fallback,
         ),
         dishes=[

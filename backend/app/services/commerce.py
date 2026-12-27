@@ -5,19 +5,19 @@ import json
 import secrets
 import uuid
 from dataclasses import dataclass
-from datetime import datetime, time, timedelta, timezone
-from zoneinfo import ZoneInfo
+from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from app.core.allergens import UNKNOWN_ALLERGEN_TOKEN, normalize_allergens, ingredient_conflicts
+from app.core.allergens import normalize_allergens
+from app.services.dish_safety import dish_violations
 from app.core.config import get_settings
 from app.models.commerce import Cart, CartItem, Dish, DishAllergen, Order, OrderItem, OrderStatusEvent, Restaurant
 from app.models.identity import Address, ProfileAllergen, User, UserProfile
 from app.models.order_confirmation import HighValueAcknowledgement, OrderConfirmation
-from app.services.restaurants import calculate_eta, city_centroid
+from app.services.restaurants import calculate_eta, city_centroid, restaurant_accepts_orders
 
 ORDER_FLOW = ("PLACED", "ACCEPTED", "PREPARING", "OUT_FOR_DELIVERY", "DELIVERED")
 HIGH_VALUE_LIMIT = 2000
@@ -79,56 +79,16 @@ def _cart_lines(db: Session, cart: Cart) -> list[CartLine]:
     return [CartLine(item=item, dish=dish, violations=[]) for item, dish in rows]
 
 
-def _diet_violation(diet: str, dish: Dish) -> bool:
-    if diet == "veg":
-        return dish.veg_type != "veg"
-    if diet == "jain":
-        return dish.veg_type != "veg" or not dish.jain_friendly
-    if diet == "eggetarian":
-        return dish.veg_type not in ("veg", "egg")
-    return diet != "nonveg"
-
-
 def _dish_allergens(db: Session, dish_id: str) -> list[str]:
     return list(db.scalars(select(DishAllergen.allergen).where(DishAllergen.dish_id == dish_id)).all())
 
 
 def _line_violations(db: Session, profile: UserProfile, dish: Dish) -> list[str]:
-    violations: list[str] = []
-    if _diet_violation(profile.diet, dish):
-        violations.append("diet_restriction")
     profile_tokens = normalize_allergens(
         list(db.scalars(select(ProfileAllergen.allergen).where(ProfileAllergen.user_id == profile.user_id)).all())
     )
-    if profile_tokens:
-        dish_tokens = _dish_allergens(db, dish.id)
-        if UNKNOWN_ALLERGEN_TOKEN in dish_tokens:
-            violations.append("allergen_metadata_unknown")
-        else:
-            canonical_dish_tokens = normalize_allergens(dish_tokens)
-            matches = sorted((set(profile_tokens) & set(canonical_dish_tokens))
-                             | ingredient_conflicts(dish.name, profile_tokens))
-            if matches:
-                violations.append("allergen_match:" + ",".join(matches))
-    return violations
-
-
-def restaurant_accepts_orders(restaurant: Restaurant, at: datetime | None = None) -> bool:
-    if not restaurant.is_open:
-        return False
-    try:
-        start_text, end_text = restaurant.open_hours.split("-", 1)
-        start = time.fromisoformat(start_text)
-        end = time.fromisoformat(end_text)
-    except ValueError:
-        return False
-    if start == end:
-        return True
-    current = (at or datetime.now(ZoneInfo("Asia/Kolkata"))).time().replace(tzinfo=None)
-    if start < end:
-        return start <= current < end
-    # Overnight window, e.g. 18:00–02:00.
-    return current >= start or current < end
+    tokens = _dish_allergens(db, dish.id) if profile_tokens else []
+    return dish_violations(profile.diet, profile_tokens, dish, tokens)
 
 
 def _restaurant_for_cart(db: Session, cart: Cart, lines: list[CartLine]) -> Restaurant:
@@ -427,9 +387,13 @@ def _order_response_data(db: Session, order: Order) -> dict[str, object]:
         select(OrderStatusEvent).where(OrderStatusEvent.order_id == order.id).order_by(OrderStatusEvent.id)
     ).all()
     address_snapshot = json.loads(order.address_snapshot)
+    restaurant_id = db.get(Dish, items[0].dish_id).restaurant_id if items else ""
+    restaurant = db.get(Restaurant, restaurant_id) if restaurant_id else None
     return {
         "id": order.id, "status": order.status, "total": order.total,
-        "restaurant_id": db.get(Dish, items[0].dish_id).restaurant_id if items else "",
+        "restaurant_id": restaurant_id,
+        "restaurant_name": restaurant.name if restaurant else "",
+        "created_at": order.created_at.isoformat() if order.created_at else "",
         "items": [
             {"dish_id": item.dish_id, "dish_name": item.dish_name, "quantity": item.quantity,
              "unit_price": item.unit_price, "line_total": item.quantity * item.unit_price}
@@ -554,6 +518,14 @@ def get_order(db: Session, user: User, order_id: str) -> dict[str, object]:
     if order is None:
         raise CommerceError(404, "Order not found", "order_not_found")
     return _order_response_data(db, order)
+
+
+def list_orders(db: Session, user: User, status: str | None = None) -> list[dict[str, object]]:
+    stmt = select(Order).where(Order.user_id == user.id)
+    if status is not None:
+        stmt = stmt.where(Order.status == status)
+    orders = db.scalars(stmt.order_by(Order.created_at.desc(), Order.id.desc())).all()
+    return [_order_response_data(db, order) for order in orders]
 
 
 def transition_order(db: Session, user: User, order_id: str, new_status: str) -> dict[str, object]:

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from typing import Literal
+
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 
@@ -11,7 +13,7 @@ from app.schemas.commerce import (
     OrderResponse, OrderStatusUpdate, PlaceOrderRequest,
 )
 from app.services.commerce import (
-    CommerceError, acknowledge_high_value, add_to_cart, cancel_order, get_order, place_order,
+    CommerceError, acknowledge_high_value, add_to_cart, cancel_order, get_order, list_orders, place_order,
     preview_order, remove_cart_item, transition_order, update_cart_item, view_cart,
 )
 
@@ -89,6 +91,18 @@ def create_order(
 ) -> dict[str, object]:
     try:
         return place_order(db, current, payload.confirmation_id)
+    except CommerceError as exc:
+        _raise_http(exc)
+
+
+@router.get("/api/orders", response_model=list[OrderResponse])
+def get_orders(
+    status: Literal["PLACED", "ACCEPTED", "PREPARING", "OUT_FOR_DELIVERY", "DELIVERED", "CANCELLED"] | None = None,
+    current: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> list[dict[str, object]]:
+    try:
+        return list_orders(db, current, status)
     except CommerceError as exc:
         _raise_http(exc)
 

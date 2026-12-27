@@ -82,6 +82,8 @@ class OrderResponse(BaseModel):
     status: str
     total: int
     restaurant_id: str
+    restaurant_name: str = ""
+    created_at: str = ""
     items: list[OrderItemResponse]
     address_snapshot: dict[str, object]
     is_fallback_address: bool

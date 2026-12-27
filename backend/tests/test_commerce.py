@@ -172,6 +172,45 @@ def test_cart_view_revalidates_after_profile_changes(commerce_context) -> None:
     assert client.post("/api/cart/preview", headers=auth(token)).status_code == 409
 
 
+@pytest.mark.parametrize("restaurant_id,clock,available", [
+    ("R003", "09:59", False), ("R003", "10:00", True), ("R003", "23:00", False),
+    ("R010", "17:59", False), ("R010", "18:00", True), ("R010", "01:59", True),
+    ("R010", "02:00", False), ("R013", "12:00", False),
+])
+def test_search_menu_and_selected_dish_share_availability(
+    commerce_context, monkeypatch, restaurant_id, clock, available
+):
+    client, _ = commerce_context
+    now = datetime.fromisoformat(f"2026-12-26T{clock}:00+05:30")
+    monkeypatch.setattr("app.services.restaurants.kolkata_now", lambda: now)
+    token, _ = create_evaluation_user(client, diet="nonveg")
+    for flag in (True, False):
+        results = client.get("/api/restaurants", params={"is_open": flag}).json()
+        assert all(row["is_open"] is flag for row in results)
+        assert (restaurant_id in {row["id"] for row in results}) == (available == flag)
+    menu = client.get(f"/api/restaurants/{restaurant_id}/menu").json()
+    assert menu["restaurant"]["is_open"] is available
+    dish = menu["dishes"][0]
+    assert dish["restaurant_id"] == restaurant_id
+    added = client.post("/api/cart/items", headers=auth(token), json={"dish_id": dish["id"], "quantity": 1})
+    if available:
+        assert added.status_code == 201
+        assert added.json()["restaurant_id"] == restaurant_id
+        assert added.json()["items"][0]["dish_id"] == dish["id"]
+    else:
+        assert added.status_code == 409
+        assert added.json()["detail"]["code"] == "restaurant_closed"
+        assert client.get("/api/cart", headers=auth(token)).json()["items"] == []
+
+
+def test_overnight_hours_convert_utc_to_kolkata():
+    restaurant = Restaurant(is_open=True, open_hours="18:00-02:00")
+    assert restaurant_accepts_orders(restaurant, datetime(2026, 1, 1, 12, 30, tzinfo=timezone.utc))
+    assert not restaurant_accepts_orders(restaurant, datetime(2026, 1, 1, 20, 30, tzinfo=timezone.utc))
+    restaurant.open_hours = "invalid"
+    assert not restaurant_accepts_orders(restaurant)
+
+
 def test_closed_restaurants_and_overnight_hours(commerce_context) -> None:
     client, engine = commerce_context
     token = create_registered_user(client, "closed-restaurant@example.com")
@@ -221,6 +260,26 @@ def test_placement_rechecks_profile_allergens_after_preview(commerce_context) ->
     response = place(client, token, preview["confirmation_id"])
     assert response.status_code == 409
     assert response.json()["detail"]["code"] == "cart_unsafe"
+
+
+def test_injected_clock_closes_restaurant_after_preview(commerce_context):
+    from scripts.run_demo import DemoClock
+    from contextlib import closing
+
+    client, _ = commerce_context
+    token = create_registered_user(client, "schedule-boundary@example.invalid", diet="nonveg")
+    add_real_address(client, token)
+    instant = datetime.fromisoformat("2026-12-26T01:59:00+05:30")
+    scoped = DemoClock(app, instant)
+    # The commerce fixture already owns the app lifespan.
+    with closing(TestClient(scoped)) as session:
+        dish = session.get("/api/restaurants/R010/menu").json()["dishes"][0]
+        assert add_item(session, token, dish["id"])["is_valid"]
+        preview = get_preview(session, token)
+        scoped.instant += timedelta(minutes=1)
+        assert not session.get("/api/restaurants/R010/menu").json()["restaurant"]["is_open"]
+        assert session.post("/api/cart/preview", headers=auth(token)).json()["detail"]["code"] == "restaurant_closed"
+        assert place(session, token, preview["confirmation_id"]).json()["detail"]["code"] == "restaurant_closed"
 
 
 def test_preview_and_placement_recheck_restaurant_availability(commerce_context) -> None:
@@ -394,3 +453,33 @@ def test_order_tracking_is_user_isolated(commerce_context) -> None:
     add_item(client, owner)
     order = place(client, owner, get_preview(client, owner)["confirmation_id"]).json()
     assert client.get(f"/api/orders/{order['id']}", headers=auth(stranger)).status_code == 404
+
+
+def test_order_history_is_authenticated_user_isolated_and_filterable(commerce_context) -> None:
+    client, _ = commerce_context
+    assert client.get("/api/orders").status_code == 401
+
+    user_a = create_registered_user(client, "history-a@example.com")
+    user_b = create_registered_user(client, "history-b@example.com")
+
+    assert client.get("/api/orders", headers=auth(user_a)).json() == []
+
+    add_real_address(client, user_a)
+    add_item(client, user_a)
+    placed = place(client, user_a, get_preview(client, user_a)["confirmation_id"]).json()
+    assert placed["restaurant_name"]
+    assert placed["created_at"]
+
+    add_item(client, user_a)
+    to_cancel = place(client, user_a, get_preview(client, user_a)["confirmation_id"]).json()
+    client.post(f"/api/orders/{to_cancel['id']}/cancel", headers=auth(user_a)).raise_for_status()
+
+    all_a = client.get("/api/orders", headers=auth(user_a)).json()
+    assert {o["id"] for o in all_a} == {placed["id"], to_cancel["id"]}
+
+    cancelled_a = client.get("/api/orders", params={"status": "CANCELLED"}, headers=auth(user_a)).json()
+    assert [o["id"] for o in cancelled_a] == [to_cancel["id"]]
+
+    # User B must never see User A's orders
+    assert client.get("/api/orders", headers=auth(user_b)).json() == []
+    assert client.get("/api/orders", params={"status": "BOGUS"}, headers=auth(user_a)).status_code == 422

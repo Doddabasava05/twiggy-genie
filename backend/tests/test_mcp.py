@@ -5,6 +5,7 @@ import json
 import socket
 import threading
 import time
+from datetime import datetime
 from collections.abc import AsyncIterator, Iterator
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -34,6 +35,83 @@ from app.services.auth import create_evaluation_user
 from app.services.agent import GenieAgent, new_conversation
 from scripts.import_dataset import import_dataset
 from scripts.validate_dataset import DATA_DIR
+
+
+def test_r007_rest_mcp_menu_options_and_authoritative_cart_price(mcp_context, monkeypatch):
+    from app.database.session import get_db
+    from app.schemas.restaurant import RestaurantMenu
+    from app.mcp_server.server import GetMenuResult
+
+    factory, _ = mcp_context
+    monkeypatch.setattr("app.services.restaurants.kolkata_now", lambda: datetime(2026, 12, 26, 12))
+
+    def session():
+        with factory() as db:
+            yield db
+
+    monkeypatch.setitem(app.dependency_overrides, get_db, session)
+    _, token = create_eval_token(factory)
+
+    async def run():
+        async with app.router.lifespan_context(app), mcp_client(token) as client:
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),
+                                         base_url=app_settings.mcp_internal_base_url) as http:
+                rest = (await http.get("/api/restaurants/R007/menu")).raise_for_status().json()
+            result = await client.call_tool("get_menu", {"restaurant_id": "R007"})
+            assert not result.isError and result.structuredContent == rest
+            rows = rest["dishes"]
+            assert len(rows) == len({d["id"] for d in rows}) == 25
+            assert all(d["restaurant_id"] == "R007" for d in rows)
+            assert [(d["id"], d["price"], d["prep_minutes"]) for d in rows[:5]] == [
+                ("D0151", 148, 12), ("D0152", 148, 15), ("D0153", 148, 12),
+                ("D0154", 223, 18), ("D0155", 148, 25),
+            ]
+            assert rows[0]["allergens"] == ["dairy", "tree_nut"]
+            assert rows[0]["jain_friendly"] and rows[0]["veg_type"] == "veg"
+            for schema in (RestaurantMenu, GetMenuResult):
+                data = dict(rest, dishes=rows + [rows[0]])
+                assert schema.model_validate(data).model_dump() == rest
+                with pytest.raises(ValueError, match="Conflicting"):
+                    schema.model_validate(dict(rest, dishes=rows + [dict(rows[0], price=1)]))
+            for dish in rows[:5]:
+                cart = await client.call_tool("add_to_cart", {"dish_id": dish["id"]})
+                assert not cart.isError
+                item = next(i for i in cart.structuredContent["items"] if i["dish_id"] == dish["id"])
+                assert item["unit_price"] == dish["price"] and item["quantity"] == 1
+
+    asyncio.run(run())
+
+
+def test_mcp_menu_selection_rechecks_closing_time(mcp_context, monkeypatch):
+    factory, _ = mcp_context
+    _, token = create_eval_token(factory, diet="nonveg")
+    now = datetime(2026, 12, 26, 1, 59)
+    monkeypatch.setattr("app.services.restaurants.kolkata_now", lambda: now)
+
+    async def run():
+        nonlocal now
+        async with app.router.lifespan_context(app), mcp_client(token) as client:
+            async def check_catalog(available):
+                search = await client.call_tool("search_restaurants", {"is_open": True})
+                assert any(r["id"] == "R010" for r in search.structuredContent["restaurants"]) is available
+                menu = await client.call_tool("get_menu", {"restaurant_id": "R010"})
+                assert menu.structuredContent["restaurant"]["is_open"] is available
+                dish = menu.structuredContent["dishes"][0]
+                assert dish["restaurant_id"] == "R010"
+                return dish["id"]
+
+            selected = await check_catalog(True)
+            now = now.replace(hour=2, minute=0)
+            rejected = await client.call_tool("add_to_cart", {"dish_id": selected})
+            assert rejected.isError and "restaurant_closed" in rejected.content[0].text
+            assert (await client.call_tool("view_cart", {})).structuredContent["items"] == []
+            await check_catalog(False)
+            now = now.replace(hour=18)
+            added = await client.call_tool("add_to_cart", {"dish_id": selected})
+            assert not added.isError and added.structuredContent["restaurant_id"] == "R010"
+            assert added.structuredContent["items"][0]["dish_id"] == selected
+
+    asyncio.run(run())
 
 
 def test_real_mcp_client_streamable_http_auth_tools_and_commerce(mcp_context) -> None:
@@ -363,6 +441,21 @@ def test_ambiguous_request_returns_a_persisted_clarification_without_retry(mcp_c
     assert "Which dish and restaurant" in result["response"]
     assert conversation.pending_clarification == result["response"]
     assert conversation.history[-1]["parts"][0]["text"] == result["response"]
+
+
+def test_agent_explains_closed_dish_without_preview(mcp_context, monkeypatch):
+    factory, _ = mcp_context
+    monkeypatch.setattr("app.services.restaurants.kolkata_now", lambda: datetime(2026, 12, 26, 3, 24))
+    with factory() as db:
+        city = db.get(Restaurant, "R010").city
+    uid, token = create_eval_token(factory, city=city, diet="nonveg")
+    model = FunctionCallGemini(("get_menu", {"restaurant_id": "R010"}),
+                               ("add_to_cart", {"dish_id": "D0226", "quantity": 1}))
+    result, state, _ = run_agent_with_mock(factory, uid, token, "Add one portion", model)
+    assert "closed now" in result["response"]
+    assert not state.pending_confirmation
+    assert [t["tool"] for t in result["traces"]] == ["get_menu", "view_cart", "add_to_cart"]
+    assert result["traces"][-1]["status"] == "error"
 
 
 def test_rejected_cart_mutation_stops_model_tool_retry_loop(mcp_context) -> None:

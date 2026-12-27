@@ -62,14 +62,27 @@ def allergy_reply(observations, profile, filters=None, allergens=()):
             return (f"I cannot verify a suitable {restrictions} {diet}{filters.cuisine} option in {filters.city}. "
                     "Would you like me to explore alternative cuisines?")
     if menus:
-        options = [f"{d['name']} at {menu['restaurant']['name']} (₹{d['price']})"
-                   for menu in menus for d in menu["dishes"]
-                   if (profile.default_budget is None or d["price"] <= profile.default_budget)
-                   and (not filters or filters.matches(d))]
+        options = {}
+        for menu in menus:
+            restaurant = menu["restaurant"]
+            for dish in menu["dishes"]:
+                if profile.default_budget is not None and dish["price"] > profile.default_budget:
+                    continue
+                if filters and not filters.matches(dish):
+                    continue
+                label = f"{dish['name']} at {restaurant['name']}"
+                if restaurant.get("is_open") is False:
+                    label += " — closed now"
+                key = (restaurant.get("id"), " ".join(label.casefold().split()))
+                _, prices = options.setdefault(key, (label, {}))
+                ref = f" #{dish['id']}" if dish.get("id") else ""
+                prices.setdefault(dish.get("id") or dish["price"], f"₹{dish['price']}{ref}")
         if options:
-            return "Matching menu options:\n" + "\n".join(dict.fromkeys(options[:5])) + "\nWhich would you like?"
+            lines = [f"{label} ({', '.join(prices.values())})" for label, prices in list(options.values())[:5]]
+            return "Matching menu options:\n" + "\n".join(lines) + "\nWhich would you like?"
         return "I cannot verify a suitable dish on these menus. Would you like an alternative?"
-    names = [r["name"] for name, data in observations if name == "search_restaurants"
+    names = [r["name"] + (" (closed now)" if r.get("is_open") is False else "")
+             for name, data in observations if name == "search_restaurants"
              for r in data["restaurants"]]
     if names:
         check = "allergens" if allergens else "prices"
@@ -385,6 +398,8 @@ class GenieAgent:
                         trace["status"] = "error"
                         if name == "add_to_cart":
                             response_text = "I couldn’t add that item because it did not pass the cart checks. Would you like a safe alternative?"
+                            if any("restaurant_closed:" in detail for detail in payload["details"]):
+                                response_text = "That restaurant is closed now. Would you like me to look for an open alternative?"
                             stop_for_rejection = True
                         elif name == "place_order" or (name == "preview_order" and args.get("high_value_acknowledgement_id")):
                             response_text = "Checkout was rejected. Would you like a fresh preview to review the current cart?"
@@ -498,11 +513,109 @@ class GenieAgent:
             response_text = "I could not complete that request. Please clarify what you would like to do."
         if not final_response_in_history:
             history.append({"role": "model", "parts": [{"text": response_text}]})
+        recommendations = _build_recommendations(observations, profile, filters, allergens)
+        if recommendations and history and history[-1].get("role") == "model":
+            history[-1]["recommendations"] = recommendations
         conversation.history = history[-80:]
         conversation.pending_clarification = response_text if "?" in response_text else None
         db.add(conversation)
         db.commit()
-        return {"conversation_id": conversation.id, "response": response_text, "traces": traces, "usage": usage}
+        result_payload: dict[str, Any] = {
+            "conversation_id": conversation.id,
+            "response": response_text,
+            "traces": traces,
+            "usage": usage,
+        }
+        if recommendations:
+            result_payload["recommendations"] = recommendations
+        return result_payload
+
+
+def dish_details(dish):
+    """Copy only verified per-option fields. Card rating refers to the restaurant."""
+    keys = ("veg_type", "jain_friendly", "allergens", "allergen_metadata_known", "prep_minutes", "spice_level")
+    return {**{k: dish[k] for k in keys if k in dish}, "dish_rating": dish.get("rating")}
+
+
+def _build_recommendations(observations, profile, filters, allergens) -> list[dict[str, Any]]:
+    """Build structured UI cards strictly from verified MCP tool results in this turn."""
+    cards: list[dict[str, Any]] = []
+    seen_dishes: set[str] = set()
+    diet_label = {"veg": "Vegetarian", "jain": "Jain-friendly", "eggetarian": "Eggetarian"}.get(
+        getattr(profile, "diet", "") or "", ""
+    )
+    budget = filters.budget if filters and filters.budget is not None else getattr(profile, "default_budget", None)
+
+    for name, data in reversed(observations):
+        if name == "get_menu" and isinstance(data, dict) and isinstance(data.get("restaurant"), dict):
+            rest = data["restaurant"]
+            for dish in data.get("dishes", []):
+                did = dish.get("id")
+                if not did or did in seen_dishes:
+                    continue
+                if budget is not None and dish.get("price", 0) > budget:
+                    continue
+                seen_dishes.add(did)
+                reasons = []
+                if dish.get("jain_friendly"):
+                    reasons.append("Jain-friendly")
+                elif diet_label:
+                    reasons.append(diet_label)
+                if budget is not None:
+                    reasons.append(f"Within ₹{budget}")
+                if allergens:
+                    reasons.append("Allergen-checked")
+                cards.append({
+                    "kind": "dish",
+                    "restaurant_id": rest.get("id", ""),
+                    "restaurant_name": rest.get("name", ""),
+                    "cuisine": rest.get("cuisine", ""),
+                    "rating": float(rest.get("rating", 0)),
+                    "is_open": bool(rest.get("is_open", False)),
+                    "price_band": rest.get("price_band"),
+                    "estimated_eta_minutes": dish.get("estimated_eta_minutes") or rest.get("estimated_eta_minutes"),
+                    "eta_is_fallback": bool(dish.get("eta_is_fallback", rest.get("eta_is_fallback", False))),
+                    "dish_id": did,
+                    "dish_name": dish.get("name", ""),
+                    "price": int(dish.get("price", 0)),
+                    **dish_details(dish),
+                    "match_reason": " · ".join(reasons) if reasons else "From menu",
+                })
+                if len(cards) >= 6:
+                    return cards
+            if cards:
+                return cards
+
+    seen_restaurants: set[str] = set()
+    for name, data in reversed(observations):
+        if name == "search_restaurants" and isinstance(data, dict):
+            for rest in data.get("restaurants", []):
+                rid = rest.get("id")
+                if not rid or rid in seen_restaurants:
+                    continue
+                seen_restaurants.add(rid)
+                reasons = []
+                if diet_label:
+                    reasons.append(diet_label)
+                if budget is not None:
+                    reasons.append(f"Budget ≤ ₹{budget}")
+                if rest.get("is_open"):
+                    reasons.append("Open now")
+                cards.append({
+                    "kind": "restaurant",
+                    "restaurant_id": rid,
+                    "restaurant_name": rest.get("name", ""),
+                    "cuisine": rest.get("cuisine", ""),
+                    "rating": float(rest.get("rating", 0)),
+                    "is_open": bool(rest.get("is_open", False)),
+                    "price_band": rest.get("price_band"),
+                    "estimated_eta_minutes": rest.get("estimated_eta_minutes"),
+                    "eta_is_fallback": bool(rest.get("eta_is_fallback", False)),
+                    "match_reason": " · ".join(reasons) if reasons else "Matches search",
+                })
+                if len(cards) >= 6:
+                    return cards
+    return cards
 
 
 def new_conversation(user: User) -> AgentConversation:

@@ -1,9 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { api } from './api'
-import type { Order } from './types'
+import type { DemoView, Order } from './types'
 import type { account } from './storage'
 
-export function useOrder(cache: ReturnType<typeof account>) {
+export function useOrder(cache: ReturnType<typeof account>, chat?: DemoView) {
   const [order, setOrder] = useState<Order | null>(null)
   const [pending, setPending] = useState<'refresh' | 'cancel' | null>(null)
   const [error, setError] = useState('')
@@ -50,13 +50,14 @@ export function useOrder(cache: ReturnType<typeof account>) {
   }, [])
 
   useEffect(() => {
-    void request(cache.lastOrder(), 'refresh')
+    // Chat orders come from the authorized transcript, never from the dashboard cache.
+    void request(chat ? chat.order_id ?? null : cache.lastOrder(), 'refresh')
     return invalidate
-  }, [cache, request, invalidate])
+  }, [cache, request, invalidate, chat])
 
   return {
     order, pending, error, placed,
-    refresh: () => request(order?.id ?? cache.lastOrder(), 'refresh'),
+    refresh: () => request(chat ? chat.order_id ?? null : order?.id ?? cache.lastOrder(), 'refresh'),
     cancel: () => order && ['PLACED', 'ACCEPTED'].includes(order.status) && request(order.id, 'cancel'),
   }
 }

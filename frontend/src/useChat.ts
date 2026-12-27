@@ -63,6 +63,7 @@ export function useChat(cache: ReturnType<typeof account>, refreshCart: () => Pr
       if (selected) {
         setPending('Loading conversation…')
         setMessages(await history(selected))
+        setDraft('')
         setActive(selected)
         setTraces([])
         return
@@ -77,6 +78,7 @@ export function useChat(cache: ReturnType<typeof account>, refreshCart: () => Pr
         setConversations(next)
         cache.saveChats(next.map(c => c.id))
         setActive(id)
+        setDraft('')
         setMessages([])
         setTraces([])
       }
@@ -87,7 +89,8 @@ export function useChat(cache: ReturnType<typeof account>, refreshCart: () => Pr
       setMessages(prev => [...prev, { role: 'user', content: text }])
       const reply = await api.message(id, text)
       if (!mounted.current) return
-      setMessages(prev => [...prev, { role: 'assistant', content: reply.response }])
+      if (reply.conversation_id !== id) throw new Error('Unexpected conversation response.')
+      setMessages(prev => [...prev, { role: 'assistant', content: reply.response, demo: reply.demo, recommendations: reply.recommendations }])
       setTraces(reply.traces)
       await refreshCart()
     } catch (err) {
