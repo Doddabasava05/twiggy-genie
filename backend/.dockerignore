@@ -5,6 +5,7 @@
 # Include required runtime files
 !requirements.txt
 !alembic.ini
+!prod-ca-2021.crt
 
 # Include backend application
 !app/
@@ -20,6 +21,8 @@
 # Include Alembic migrations
 !migrations/
 !migrations/versions/
+!migrations/env.py
+!migrations/versions/*.py
 !migrations/**/*.py
 !migrations/script.py.mako
 
