@@ -144,7 +144,30 @@ function Dashboard({ user }: { user: User }) {
     return () => window.clearTimeout(timer)
   }, [filters.query])
 
-  const refreshCart = useCallback(async () => { try { const next = await api.cart(); setCart(next); if (next.restaurant_id) { const rows = await api.restaurants(new URLSearchParams()); setRestaurantName(rows.find(r => r.id === next.restaurant_id)?.name || next.restaurant_id) } else setRestaurantName('') } catch (err) { setError((err as Error).message) } }, [])
+  const latestCart = useRef<Cart | null>(null)
+  const cartMutation = useRef(false)
+  const applyCart = useCallback((next: Cart) => {
+    const previous = latestCart.current
+    if (previous?.cart_id && !next.cart_id) return
+    if (previous && previous.cart_id === next.cart_id && (previous.cart_version ?? -1) > (next.cart_version ?? -1)) return
+    latestCart.current = next
+    setCart(next)
+  }, [])
+  const refreshCartName = useCallback(async (restaurantId: string | null) => {
+    if (latestCart.current?.restaurant_id !== restaurantId) return
+    if (!restaurantId) { setRestaurantName(''); return }
+    const rows = await api.restaurants(new URLSearchParams())
+    if (latestCart.current?.restaurant_id === restaurantId) {
+      setRestaurantName(rows.find(r => r.id === restaurantId)?.name || restaurantId)
+    }
+  }, [])
+  const refreshCart = useCallback(async () => {
+    try {
+      const next = await api.cart()
+      applyCart(next)
+      await refreshCartName(next.restaurant_id)
+    } catch (err) { setError((err as Error).message) }
+  }, [applyCart, refreshCartName])
   const [availability, setAvailability] = useState<Opening | null>(null)
   const refreshRestaurants = useCallback(async (city?: string, budget?: number | null, activeFilters: DiscoveryFilters = DEFAULT_FILTERS, queryText = '') => {
     const params = new URLSearchParams({ use_profile: 'true' })
@@ -207,7 +230,7 @@ function Dashboard({ user }: { user: User }) {
         if (!alive) return
         setProfile(p)
         setSelectedCity(p.city)
-        setCart(c)
+        applyCart(c)
         setAddresses(addrList)
         if (c.restaurant_id) {
           const rows = await api.restaurants(new URLSearchParams())
@@ -220,7 +243,7 @@ function Dashboard({ user }: { user: User }) {
       }
     })()
     return () => { alive = false }
-  }, [])
+  }, [applyCart])
   const effectiveFilters = useMemo<DiscoveryFilters>(() => ({
     query: debouncedQuery,
     cuisine: filters.cuisine,
@@ -271,26 +294,33 @@ function Dashboard({ user }: { user: User }) {
     return () => window.clearTimeout(timer)
   }, [toast])
   async function modifyCart(action: () => Promise<Cart>, successMessage?: string) {
-    if (cartBusy) return
+    if (cartMutation.current) return
+    cartMutation.current = true
     setCartBusy(true)
     setError('')
     try {
       const next = await action()
-      setCart(next)
+      applyCart(next)
       setPreview(null)
       if (successMessage) setToast(successMessage)
-      if (next.restaurant_id) {
-        const rows = await api.restaurants(new URLSearchParams())
-        setRestaurantName(rows.find(r => r.id === next.restaurant_id)?.name || next.restaurant_id)
-      } else setRestaurantName('')
+      await refreshCartName(next.restaurant_id)
     } catch (err) {
+      if (err instanceof Error && 'code' in err && err.code === 'cart_stale') {
+        setPreview(null)
+        await refreshCart()
+      }
       if (err instanceof Error && 'code' in err && err.code === 'restaurant_closed') {
         await refreshRestaurants(activeCity || profile?.city, profile?.default_budget, effectiveFilters, debouncedQuery)
       }
       setError((err as Error).message)
     } finally {
+      cartMutation.current = false
       setCartBusy(false)
     }
+  }
+  function decrementDish(id: string) {
+    const version = cart?.cart_version
+    if (version != null) void modifyCart(() => api.decrementCart(id, version))
   }
   async function handleSelectAddress(addressId: number) {
     if (addressBusy || typeof api.updateAddress !== 'function') return
@@ -366,10 +396,11 @@ function Dashboard({ user }: { user: User }) {
       cart={cart} restaurantName={restaurantName} addresses={addresses} addressBusy={addressBusy} cartBusy={cartBusy} error={error}
       onSelectAddress={id => void handleSelectAddress(id)}
       onSet={(id, qty) => void modifyCart(() => api.setCart(id, qty))}
+      onDecrement={decrementDish}
       onRemove={id => void modifyCart(() => api.removeCart(id))}
       onPreview={() => void previewOrder()}
       onBrowse={() => document.querySelector('.tg-discovery')?.scrollIntoView({ behavior: 'smooth', block: 'start' })} /></div>
-    </div></main>{toast && <div className="tg-toast" role="status" aria-live="polite"><Check size={14} aria-hidden="true" /><span>{toast}</span></div>}{menu && <MenuDialog data={menu} cart={cart} onClose={() => setMenu(null)} onAdd={dish => void addDish(dish)} onSetQuantity={(id, qty) => void modifyCart(() => api.setCart(id, qty))} onRemove={id => void modifyCart(() => api.removeCart(id))} />} {preview && <ConfirmDialog preview={preview} restaurantName={restaurantName} selectedAddress={addresses.find(a => a.is_default) || addresses[0] || null} acknowledged={acknowledged} busy={busy} onClose={() => setPreview(null)} onAcknowledge={() => void acceptHighValue()} onPlace={() => void placeOrder()} />}</div>
+    </div></main>{toast && <div className="tg-toast" role="status" aria-live="polite"><Check size={14} aria-hidden="true" /><span>{toast}</span></div>}{menu && <MenuDialog data={menu} cart={cart} onClose={() => setMenu(null)} onAdd={dish => void addDish(dish)} onSetQuantity={(id, qty) => void modifyCart(() => api.setCart(id, qty))} onDecrement={decrementDish} cartBusy={cartBusy} />} {preview && <ConfirmDialog preview={preview} restaurantName={restaurantName} selectedAddress={addresses.find(a => a.is_default) || addresses[0] || null} acknowledged={acknowledged} busy={busy} onClose={() => setPreview(null)} onAcknowledge={() => void acceptHighValue()} onPlace={() => void placeOrder()} />}</div>
 }
 
 function Welcome({ city, onPrompt, demo, disabled }: {

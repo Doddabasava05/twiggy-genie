@@ -9,12 +9,12 @@ from app.api.dependencies import get_current_user
 from app.database.session import get_db
 from app.models.identity import User
 from app.schemas.commerce import (
-    CartItemAdd, CartItemUpdate, CartPreviewResponse, CartResponse, HighValueAcknowledgementRequest,
+    CartItemAdd, CartItemDecrement, CartItemUpdate, CartPreviewResponse, CartResponse, HighValueAcknowledgementRequest,
     OrderResponse, OrderStatusUpdate, PlaceOrderRequest,
 )
 from app.services.commerce import (
     CommerceError, acknowledge_high_value, add_to_cart, cancel_order, get_order, list_orders, place_order,
-    preview_order, remove_cart_item, transition_order, update_cart_item, view_cart,
+    decrement_cart_item, preview_order, remove_cart_item, transition_order, update_cart_item, view_cart,
 )
 
 router = APIRouter(tags=["commerce"])
@@ -51,6 +51,17 @@ def put_cart_item(
         update_cart_item(db, current, dish_id, payload.quantity)
         return view_cart(db, current)
     except CommerceError as exc:
+        _raise_http(exc)
+
+
+@router.post("/api/cart/items/{dish_id}/decrement", response_model=CartResponse)
+def decrement_item(
+    dish_id: str, payload: CartItemDecrement, current: User = Depends(get_current_user), db: Session = Depends(get_db)
+) -> dict[str, object]:
+    try:
+        return decrement_cart_item(db, current, dish_id, payload.cart_version)
+    except CommerceError as exc:
+        db.rollback()
         _raise_http(exc)
 
 

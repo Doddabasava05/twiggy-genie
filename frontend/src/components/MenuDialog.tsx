@@ -28,7 +28,8 @@ export function MenuDialog({
   onClose,
   onAdd,
   onSetQuantity,
-  onRemove,
+  onDecrement,
+  cartBusy = false,
 }: {
   data: { restaurant: Restaurant; dishes: Dish[] }
   loading?: boolean
@@ -36,7 +37,8 @@ export function MenuDialog({
   onClose: () => void
   onAdd: (dish: Dish) => void
   onSetQuantity?: (dishId: string, quantity: number) => void
-  onRemove?: (dishId: string) => void
+  onDecrement?: (dishId: string) => void
+  cartBusy?: boolean
 }) {
   const [dishQuery, setDishQuery] = useState('')
   const [vegFilter, setVegFilter] = useState<VegFilter>('all')
@@ -104,13 +106,13 @@ export function MenuDialog({
 
   function renderAction(dish: Dish, isMultiOption: boolean) {
     const qty = cartQtyByDishId.get(dish.id) || 0
-    if (qty > 0 && onSetQuantity && onRemove) {
+    if (qty > 0 && onSetQuantity && onDecrement) {
       return (
         <div className="quantity-control tg-menu-qty" aria-label={`${dish.name} quantity in cart`}>
           <button
             type="button"
-            disabled={!restaurant.is_open}
-            onClick={() => (qty > 1 ? onSetQuantity(dish.id, qty - 1) : onRemove(dish.id))}
+            disabled={cartBusy || !restaurant.is_open}
+            onClick={() => onDecrement(dish.id)}
             aria-label={`Decrease ${dish.name} (${dish.id}) quantity`}
           >
             <Minus size={12} />
@@ -118,7 +120,7 @@ export function MenuDialog({
           <span>{qty}</span>
           <button
             type="button"
-            disabled={!restaurant.is_open}
+            disabled={cartBusy || !restaurant.is_open}
             onClick={() => onSetQuantity(dish.id, qty + 1)}
             aria-label={`Increase ${dish.name} (${dish.id}) quantity`}
           >

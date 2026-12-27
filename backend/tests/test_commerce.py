@@ -1,5 +1,8 @@
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
+import sqlite3
+from threading import Barrier
 from typing import Any
 
 import pytest
@@ -14,7 +17,8 @@ from app.database.session import get_db
 from app.main import app
 from app.models.commerce import Dish, DishAllergen, Order
 from app.models.order_confirmation import OrderConfirmation
-from app.services.commerce import restaurant_accepts_orders
+from app.models.identity import User
+from app.services.commerce import CommerceError, decrement_cart_item, restaurant_accepts_orders
 from app.models.commerce import Restaurant
 from scripts.import_dataset import import_dataset
 from scripts.validate_dataset import DATA_DIR
@@ -112,6 +116,89 @@ def test_cart_crud_versions_totals_and_empty_cart(commerce_context) -> None:
     assert removed.status_code == 200
     assert removed.json()["cart_version"] == 4 and removed.json()["items"] == []
     assert client.delete("/api/cart/items/D0001", headers=auth(token)).status_code == 404
+
+
+def test_decrement_from_two_persists_one_item(commerce_context) -> None:
+    client, _ = commerce_context
+    token = create_registered_user(client, "cart-decrement@example.com")
+    before = add_item(client, token, quantity=2)
+    assert before["items"][0]["quantity"] == 2
+
+    response = client.put("/api/cart/items/D0001", headers=auth(token), json={"quantity": 1})
+
+    assert response.status_code == 200
+    updated = response.json()
+    assert updated["cart_version"] == before["cart_version"] + 1
+    assert len(updated["items"]) == 1
+    item = updated["items"][0]
+    assert (item["dish_id"], item["quantity"]) == ("D0001", 1)
+    assert updated["total"] == item["unit_price"]
+    assert client.get("/api/cart", headers=auth(token)).json() == updated
+
+
+def test_decrement_removes_only_the_last_unit_and_keeps_other_dishes(commerce_context) -> None:
+    client, _ = commerce_context
+    token = create_registered_user(client, "decrement-sequence@example.com", diet="nonveg")
+    assert add_item(client, token, quantity=3)["items"][0]["quantity"] == 3
+    cart = add_item(client, token, dish_id="D0002")
+    other = next(item for item in cart["items"] if item["dish_id"] == "D0002")
+    endpoint = "/api/cart/items/D0001/decrement"
+
+    for remaining in (2, 1, 0):
+        response = client.post(endpoint, headers=auth(token), json={"cart_version": cart["cart_version"]})
+        assert response.status_code == 200
+        updated = response.json()
+        assert updated["cart_version"] == cart["cart_version"] + 1
+        assert updated["cart_id"] == cart["cart_id"]
+        lines = {item["dish_id"]: item for item in updated["items"]}
+        assert lines["D0002"] == other
+        if remaining:
+            assert lines["D0001"]["quantity"] == remaining
+            assert lines["D0001"]["line_total"] == remaining * lines["D0001"]["unit_price"]
+        else:
+            assert "D0001" not in lines
+        assert updated["total"] == sum(item["line_total"] for item in lines.values())
+        assert client.get("/api/cart", headers=auth(token)).json() == updated
+        cart = updated
+
+    assert client.post(endpoint, headers=auth(token), json={"cart_version": cart["cart_version"]}).status_code == 404
+    assert client.get("/api/cart", headers=auth(token)).json() == cart
+
+
+def test_rapid_decrements_cannot_both_use_the_same_cart_version(commerce_context, tmp_path) -> None:
+    client, engine = commerce_context
+    email = "decrement-concurrent@example.com"
+    token = create_registered_user(client, email)
+    original = add_item(client, token, quantity=2)
+    path = tmp_path / "concurrent.sqlite"
+    # Use independent connections rather than the shared in-memory test connection.
+    with sqlite3.connect(path) as copy:
+        with engine.connect() as source:
+            source.connection.driver_connection.backup(copy)
+    concurrent = create_engine(f"sqlite:///{path}")
+    ready = Barrier(2, timeout=10)
+
+    def attempt():
+        with Session(concurrent) as db:
+            user = db.scalar(select(User).where(User.email == email))
+            assert user is not None
+            ready.wait()
+            try:
+                return decrement_cart_item(db, user, "D0001", original["cart_version"])
+            except CommerceError as exc:
+                assert exc.status_code == 409 and exc.code == "cart_stale"
+                return None
+
+    try:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(lambda _: attempt(), range(2)))
+        successful = [cart for cart in results if cart is not None]
+        assert len(successful) == 1
+        assert successful[0]["items"][0]["quantity"] == 1
+        with concurrent.connect() as db:
+            assert db.exec_driver_sql("select quantity from cart_items where cart_id = ?", (original["cart_id"],)).all() == [(1,)]
+    finally:
+        concurrent.dispose()
 
 
 def test_cart_isolation_and_single_restaurant_rule(commerce_context) -> None:

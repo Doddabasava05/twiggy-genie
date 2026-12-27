@@ -1,0 +1,10 @@
+services:
+  - type: web
+    name: twiggy-genie-contest-demo
+    runtime: docker
+    plan: free
+    branch: contest-demo
+    dockerfilePath: ./demo/contest.Dockerfile
+    dockerContext: .
+    healthCheckPath: /health
+    autoDeployTrigger: off

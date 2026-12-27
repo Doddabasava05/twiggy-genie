@@ -13,6 +13,7 @@ export function CartPanel({
   error,
   onSelectAddress,
   onSet,
+  onDecrement,
   onRemove,
   onPreview,
   onBrowse,
@@ -27,6 +28,7 @@ export function CartPanel({
   error: string
   onSelectAddress: (addressId: number) => void
   onSet: (id: string, qty: number) => void
+  onDecrement: (id: string) => void
   onRemove: (id: string) => void
   onPreview: () => void
   onBrowse: () => void
@@ -124,7 +126,7 @@ export function CartPanel({
                       <button
                         type="button"
                         disabled={cartBusy}
-                        onClick={() => (item.quantity > 1 ? onSet(item.dish_id, item.quantity - 1) : onRemove(item.dish_id))}
+                        onClick={() => onDecrement(item.dish_id)}
                         aria-label={`Decrease ${item.dish_name} quantity`}
                       >
                         −

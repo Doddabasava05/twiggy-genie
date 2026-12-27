@@ -17,6 +17,11 @@ class CartItemUpdate(BaseModel):
     quantity: int = Field(ge=1, le=99)
 
 
+class CartItemDecrement(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    cart_version: int = Field(ge=0, strict=True)
+
+
 class CartLineResponse(BaseModel):
     dish_id: str
     dish_name: str

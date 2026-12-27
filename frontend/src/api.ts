@@ -56,6 +56,7 @@ export const api = {
   menu: (id: string) => request<{ restaurant: Restaurant; dishes: Dish[] }>(`/api/restaurants/${id}/menu`),
   cart: () => request<Cart>('/api/cart'),
   addCart: (dish_id: string, quantity = 1) => request<Cart>('/api/cart/items', { method: 'POST', body: JSON.stringify({ dish_id, quantity }) }),
+  decrementCart: (dishId: string, cartVersion: number) => request<Cart>(`/api/cart/items/${encodeURIComponent(dishId)}/decrement`, { method: 'POST', body: JSON.stringify({ cart_version: cartVersion }) }),
   setCart: (dish_id: string, quantity: number) => request<Cart>(`/api/cart/items/${dish_id}`, { method: 'PUT', body: JSON.stringify({ quantity }) }),
   removeCart: (dish_id: string) => request<Cart>(`/api/cart/items/${dish_id}`, { method: 'DELETE' }),
   preview: () => request<Preview>('/api/cart/preview', { method: 'POST' }),

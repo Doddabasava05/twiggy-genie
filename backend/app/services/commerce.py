@@ -62,8 +62,15 @@ def _require_profile(db: Session, user_id: str) -> UserProfile:
     return profile
 
 
+def _lock_cart_for_write(db: Session, user_id: str) -> Cart | None:
+    # A write lock on the parent serializes cart mutations on PostgreSQL and
+    # SQLite, where SELECT FOR UPDATE alone has no effect.
+    db.execute(update(Cart).where(Cart.user_id == user_id).values(version=Cart.version, updated_at=Cart.updated_at))
+    return db.scalar(select(Cart).where(Cart.user_id == user_id).execution_options(populate_existing=True))
+
+
 def _get_or_create_cart(db: Session, user_id: str) -> Cart:
-    cart = db.scalar(select(Cart).where(Cart.user_id == user_id))
+    cart = _lock_cart_for_write(db, user_id)
     if cart is None:
         cart = Cart(id=str(uuid.uuid4()), user_id=user_id, version=0)
         db.add(cart)
@@ -191,7 +198,7 @@ def add_to_cart(db: Session, user: User, dish_id: str, quantity: int) -> Cart:
 
 def update_cart_item(db: Session, user: User, dish_id: str, quantity: int) -> Cart:
     profile = _require_profile(db, user.id)
-    cart = db.scalar(select(Cart).where(Cart.user_id == user.id))
+    cart = _lock_cart_for_write(db, user.id)
     if cart is None:
         raise CommerceError(404, "Cart item not found", "cart_item_not_found")
     item = db.scalar(select(CartItem).where(CartItem.cart_id == cart.id, CartItem.dish_id == dish_id))
@@ -216,7 +223,7 @@ def update_cart_item(db: Session, user: User, dish_id: str, quantity: int) -> Ca
 
 
 def remove_cart_item(db: Session, user: User, dish_id: str) -> Cart:
-    cart = db.scalar(select(Cart).where(Cart.user_id == user.id))
+    cart = _lock_cart_for_write(db, user.id)
     if cart is None:
         raise CommerceError(404, "Cart item not found", "cart_item_not_found")
     item = db.scalar(select(CartItem).where(CartItem.cart_id == cart.id, CartItem.dish_id == dish_id))
@@ -227,6 +234,26 @@ def remove_cart_item(db: Session, user: User, dish_id: str) -> Cart:
     db.commit()
     db.refresh(cart)
     return cart
+
+
+def decrement_cart_item(db: Session, user: User, dish_id: str, expected_version: int) -> dict[str, object]:
+    cart = _lock_cart_for_write(db, user.id)
+    if cart is None:
+        raise CommerceError(404, "Cart item not found", "cart_item_not_found")
+    if cart.version != expected_version:
+        raise CommerceError(409, "Cart changed. Review the updated cart before trying again.", "cart_stale")
+    item = db.scalar(select(CartItem).where(CartItem.cart_id == cart.id, CartItem.dish_id == dish_id))
+    if item is None or item.quantity < 1:
+        raise CommerceError(404, "Cart item not found", "cart_item_not_found")
+    if item.quantity == 1:
+        db.delete(item)
+    else:
+        item.quantity -= 1
+    _touch_cart(cart)
+    db.flush()
+    result = view_cart(db, user)
+    db.commit()
+    return result
 
 
 def view_cart(db: Session, user: User) -> dict[str, object]:

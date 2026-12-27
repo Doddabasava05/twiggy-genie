@@ -60,6 +60,27 @@ const dishes: Dish[] = [
 ]
 
 describe('Phase 3: MenuDialog duplicate-ID safety, variants, and filtering', () => {
+  it.each([1, 2, 3])('sends the selected dish to the shared decrement action at quantity %i', quantity => {
+    const onDecrement = vi.fn()
+    const onSetQuantity = vi.fn()
+    const props = {
+      data: { restaurant, dishes: [dishes[0]] },
+      cart: {
+        cart_id: 'cart', cart_version: 3, restaurant_id: restaurant.id, total: 148 * quantity,
+        is_valid: true, violations: [],
+        items: [{ dish_id: 'D0151', dish_name: 'Rasmalai', restaurant_id: restaurant.id,
+          quantity, unit_price: 148, line_total: 148 * quantity, violations: [] }],
+      },
+      onClose: vi.fn(), onAdd: vi.fn(), onSetQuantity, onDecrement,
+    }
+    const menu = render(<MenuDialog {...props} />)
+    fireEvent.click(screen.getByRole('button', { name: 'Decrease Rasmalai (D0151) quantity' }))
+    expect(onDecrement).toHaveBeenCalledExactlyOnceWith('D0151')
+    expect(onSetQuantity).not.toHaveBeenCalled()
+    menu.rerender(<MenuDialog {...props} cartBusy />)
+    expect(screen.getByRole('button', { name: 'Decrease Rasmalai (D0151) quantity' })).toBeDisabled()
+  })
+
   it('never renders duplicate dish IDs, preserves repeated-name records with exact prices, and maps Add to exact dish ID', () => {
     const onAdd = vi.fn()
     render(
